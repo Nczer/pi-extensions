@@ -16,6 +16,36 @@ import * as path from "node:path";
 // Single rotating backup slot per session directory.
 // Not *.jsonl so pi's session discovery (findMostRecentSession / session list) ignores it.
 const BAK_NAME = ".nn.bak";
+// Evidence trail for failures that happen where nobody can see them: a session
+// replacement can take pi down before anything lands in the transcript.
+const LOG_NAME = ".nn.log";
+
+/** Append one failure to the session directory's log. Never throws, never
+ *  awaits — the caller may be mid-teardown. */
+function logFailure(logPath: string, what: string, error: unknown, extra?: Record<string, string>): void {
+  const detail = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
+  const fields = extra ? ` ${JSON.stringify(extra)}` : "";
+  void fs.appendFile(logPath, `[${new Date().toISOString()}] ${what}${fields}: ${detail}\n`, "utf8").catch(() => {});
+}
+
+/** Report an outcome to the UI.
+ *
+ *  A ctx handed to `withSession` can already be dead: pi invalidates a
+ *  session's runner on dispose, and every accessor of a ctx built from an
+ *  invalidated runner throws. Reporting must never be what exits pi, so a
+ *  failure here is logged and dropped — the outcome itself already happened. */
+function safeNotify(
+  ctx: { ui: { notify(message: string, type?: "info" | "warning" | "error"): void } },
+  message: string,
+  type: "info" | "warning",
+  logPath: string,
+): void {
+  try {
+    ctx.ui.notify(message, type);
+  } catch (e) {
+    logFailure(logPath, `notify failed: ${message}`, e);
+  }
+}
 
 /**
  * Rebuild pi's own session file name from the backup's header entry, so the
@@ -83,38 +113,43 @@ export default function nnExtension(pi: ExtensionAPI) {
       // Start a fresh session first, then move the old file inside the callback
       // to avoid any race with the session manager's teardown/flush logic.
       const fileToMove = sessionFile;
+      const logPath = path.join(path.dirname(sessionFile), LOG_NAME);
       const result = await ctx.newSession({
         withSession: async (newCtx) => {
+          // The fs work and the report stay separate: wrapping the notify in
+          // this try used to report a dead replacement ctx as a failed rename,
+          // and the catch's own notify re-threw it as an uncaught error.
+          let report: string;
+          let tone: "info" | "warning" = "info";
           try {
             // POSIX rename overwrites the target, but unlink first for portability.
             await fs.unlink(bakPath).catch((e) => {
               if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
             });
             await fs.rename(fileToMove, bakPath);
-            newCtx.ui.notify(
-              hadBackup
-                ? "New session started; previous backup replaced"
-                : "New session started; session backed up",
-              "info",
-            );
+            report = hadBackup
+              ? "New session started; previous backup replaced"
+              : "New session started; session backed up";
           } catch (e) {
+            logFailure(logPath, "backup", e, { from: fileToMove, to: bakPath });
             // ENOENT means the old file is already gone — the backup slot will be
             // empty, which is still a valid end state.
             if ((e as NodeJS.ErrnoException).code === "ENOENT") {
-              newCtx.ui.notify("New session started; old session already gone (nothing backed up)", "info");
+              report = "New session started; old session already gone (nothing backed up)";
             } else {
-              newCtx.ui.notify(
-                `New session started; could not back up old file: ${e instanceof Error ? e.message : String(e)}`,
-                "warning",
-              );
+              tone = "warning";
+              report = `New session started; could not back up old file: ${e instanceof Error ? e.message : String(e)}`;
             }
           }
+          safeNotify(newCtx, report, tone, logPath);
         },
       });
 
-      // Cancellation happens before teardown, so ctx is still valid here.
+      // Cancellation happens before teardown, so this ctx is still live — but
+      // any use of the old ctx after newSession() is the pattern that breaks, so
+      // it goes through the guarded path too.
       if (result.cancelled) {
-        ctx.ui.notify("New session was cancelled; old session kept", "info");
+        safeNotify(ctx, "New session was cancelled; old session kept", "info", logPath);
       }
     },
   });
@@ -198,24 +233,27 @@ export default function nnExtension(pi: ExtensionAPI) {
       // Move the outgoing session into the slot only after the old session manager
       // has been torn down, so nothing appends to a file we have already renamed.
       const outgoing = sessionFile;
+      const logPath = path.join(sessionDir, LOG_NAME);
       const result = await ctx.switchSession(targetPath, {
         withSession: async (newCtx) => {
+          let report: string;
+          let tone: "info" | "warning" = "info";
           try {
             await fs.rename(outgoing, bakPath);
-            newCtx.ui.notify(`Restored ${path.basename(targetPath)}; previous session moved to ${BAK_NAME}`, "info");
+            report = `Restored ${path.basename(targetPath)}; previous session moved to ${BAK_NAME}`;
           } catch (e) {
-            newCtx.ui.notify(
-              `Restored, but the previous session was left at ${outgoing} (${e instanceof Error ? e.message : String(e)})`,
-              "warning",
-            );
+            logFailure(logPath, "swap", e, { from: outgoing, to: bakPath });
+            tone = "warning";
+            report = `Restored, but the previous session was left at ${outgoing} (${e instanceof Error ? e.message : String(e)})`;
           }
+          safeNotify(newCtx, report, tone, logPath);
         },
       });
 
       // Cancellation happens before teardown, so the switch never happened: undo the rename.
       if (result.cancelled) {
         await fs.rename(targetPath, bakPath).catch(() => {});
-        ctx.ui.notify("Restore cancelled; backup put back", "info");
+        safeNotify(ctx, "Restore cancelled; backup put back", "info", logPath);
       }
     },
   });

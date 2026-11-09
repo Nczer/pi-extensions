@@ -35,6 +35,10 @@ The backup file is plain JSONL in the same format as session files. `/nnr` is th
 
 Only the most recent `/nn` is recoverable — the slot holds one session, and each `/nn` replaces it.
 
+## Failure log
+
+Both commands report their outcome through the replacement-session ctx, which pi can already have invalidated by the time the callback runs (`withSession` gets a dead ctx, every accessor throws). A failure there must never be what exits pi, so the report is guarded: if it cannot be shown, the outcome and full stack are appended to `<session-dir>/.nn.log` instead. Filesystem failures are logged there too, so a silent "nothing backed up" always has a trace. Like `.nn.bak`, the log is not `*.jsonl` and is ignored by pi's session list.
+
 ## Why
 
 Useful when you want to quickly discard the current conversation and start over — similar to closing a terminal tab and opening a new one, but without leaving pi, and with a safety net: the previous session is always one file away.
