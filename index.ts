@@ -12,6 +12,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { withUILock } from "./ui-lock";
 
 // Single rotating backup slot per session directory.
 // Not *.jsonl so pi's session discovery (findMostRecentSession / session list) ignores it.
@@ -82,9 +83,11 @@ export default function nnExtension(pi: ExtensionAPI) {
       const bakPath = path.join(path.dirname(sessionFile), BAK_NAME);
 
       // Confirm before archiving
-      const ok = await ctx.ui.confirm(
-        "Back up current session?",
-        `This will start a new session and move the current session to:\n${bakPath}\nAny previous backup will be deleted.`,
+      const ok = await withUILock(() =>
+        ctx.ui.confirm(
+          "Back up current session?",
+          `This will start a new session and move the current session to:\n${bakPath}\nAny previous backup will be deleted.`,
+        ),
       );
 
       if (!ok) {
@@ -95,9 +98,11 @@ export default function nnExtension(pi: ExtensionAPI) {
       // Second confirmation for sessions with a custom name
       const sessionName = ctx.sessionManager.getSessionName();
       if (sessionName) {
-        const ok2 = await ctx.ui.confirm(
-          "Back up named session?",
-          `This session has a custom name ("${sessionName}").\nIts previous backup will be replaced. Continue?`,
+        const ok2 = await withUILock(() =>
+          ctx.ui.confirm(
+            "Back up named session?",
+            `This session has a custom name ("${sessionName}").\nIts previous backup will be replaced. Continue?`,
+          ),
         );
 
         if (!ok2) {
@@ -212,9 +217,11 @@ export default function nnExtension(pi: ExtensionAPI) {
         targetPath = path.join(sessionDir, `${base}-${i}.jsonl`);
       }
 
-      const ok = await ctx.ui.confirm(
-        "Restore backed-up session?",
-        `Restore:\n  ${bakPath}\n  -> ${targetPath}\n\nCurrent session moves to:\n  ${bakPath}\n\nRun /nnr again to swap back.`,
+      const ok = await withUILock(() =>
+        ctx.ui.confirm(
+          "Restore backed-up session?",
+          `Restore:\n  ${bakPath}\n  -> ${targetPath}\n\nCurrent session moves to:\n  ${bakPath}\n\nRun /nnr again to swap back.`,
+        ),
       );
       if (!ok) {
         ctx.ui.notify("Cancelled", "info");
