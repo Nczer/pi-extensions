@@ -6,5 +6,8 @@
     "extensions": [
       "./index.ts"
     ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
   }
 }
