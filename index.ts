@@ -63,7 +63,13 @@ function sessionFileNameFromHeader(firstLine: string): string | null {
   }
   if (!header || typeof header !== "object") return null;
   const h = header as { type?: unknown; id?: unknown; timestamp?: unknown };
-  if (h.type !== "session" || typeof h.id !== "string" || typeof h.timestamp !== "string") {
+  const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+  const SAFE_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+  if (
+    h.type !== "session" ||
+    typeof h.id !== "string" || !SAFE_ID.test(h.id) ||
+    typeof h.timestamp !== "string" || !SAFE_TS.test(h.timestamp)
+  ) {
     return null;
   }
   return `${h.timestamp.replace(/[:.]/g, "-")}_${h.id}.jsonl`;
@@ -127,10 +133,8 @@ export default function nnExtension(pi: ExtensionAPI) {
           let report: string;
           let tone: "info" | "warning" = "info";
           try {
-            // POSIX rename overwrites the target, but unlink first for portability.
-            await fs.unlink(bakPath).catch((e) => {
-              if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-            });
+            // Verify source exists before touching any existing backup.
+            await fs.access(fileToMove);
             await fs.rename(fileToMove, bakPath);
             report = hadBackup
               ? "New session started; previous backup replaced"
@@ -181,9 +185,18 @@ export default function nnExtension(pi: ExtensionAPI) {
         return;
       }
 
-      let bakContent: string;
+      let firstLine: string;
       try {
-        bakContent = await fs.readFile(bakPath, "utf8");
+        const fh = await fs.open(bakPath, "r");
+        try {
+          const buf = Buffer.alloc(8192);
+          const { bytesRead } = await fh.read(buf, 0, 8192, 0);
+          const text = buf.toString("utf8", 0, bytesRead);
+          const nl = text.indexOf("\n");
+          firstLine = (nl === -1 ? text : text.slice(0, nl)).replace(/\r$/, "");
+        } finally {
+          await fh.close();
+        }
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code === "ENOENT") {
           ctx.ui.notify(`No backup to restore (${BAK_NAME} is empty)`, "info");
@@ -193,7 +206,7 @@ export default function nnExtension(pi: ExtensionAPI) {
         return;
       }
 
-      const name = sessionFileNameFromHeader(bakContent.slice(0, bakContent.indexOf("\n")));
+      const name = sessionFileNameFromHeader(firstLine);
       if (!name) {
         ctx.ui.notify(
           `${BAK_NAME} header is unreadable; restore aborted. Rename it to *.jsonl by hand to recover it.`,
