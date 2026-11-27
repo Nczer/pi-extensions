@@ -217,7 +217,7 @@ export default function nnExtension(pi: ExtensionAPI) {
 
       // Keep pi's name, but never clobber an existing session file.
       let targetPath = path.join(sessionDir, name);
-      if (targetPath === path.resolve(sessionFile)) {
+      if (path.resolve(targetPath) === path.resolve(sessionFile)) {
         ctx.ui.notify("The backup belongs to this session; nothing to swap", "info");
         return;
       }
@@ -254,26 +254,52 @@ export default function nnExtension(pi: ExtensionAPI) {
       // has been torn down, so nothing appends to a file we have already renamed.
       const outgoing = sessionFile;
       const logPath = path.join(sessionDir, LOG_NAME);
-      const result = await ctx.switchSession(targetPath, {
-        withSession: async (newCtx) => {
-          let report: string;
-          let tone: "info" | "warning" = "info";
-          try {
-            await fs.rename(outgoing, bakPath);
-            report = `Restored ${path.basename(targetPath)}; previous session moved to ${BAK_NAME}`;
-          } catch (e) {
-            logFailure(logPath, "swap", e, { from: outgoing, to: bakPath });
-            tone = "warning";
-            report = `Restored, but the previous session was left at ${outgoing} (${e instanceof Error ? e.message : String(e)})`;
-          }
-          safeNotify(newCtx, report, tone, logPath);
-        },
-      });
+      let result: { cancelled?: boolean };
+      try {
+        result = await ctx.switchSession(targetPath, {
+          withSession: async (newCtx) => {
+            let report: string;
+            let tone: "info" | "warning" = "info";
+            try {
+              await fs.rename(outgoing, bakPath);
+              report = `Restored ${path.basename(targetPath)}; previous session moved to ${BAK_NAME}`;
+            } catch (e) {
+              logFailure(logPath, "swap", e, { from: outgoing, to: bakPath });
+              tone = "warning";
+              report = `Restored, but the previous session was left at ${outgoing} (${e instanceof Error ? e.message : String(e)})`;
+            }
+            safeNotify(newCtx, report, tone, logPath);
+          },
+        });
+      } catch (e) {
+        let undoFailed = false;
+        try {
+          await fs.rename(targetPath, bakPath);
+        } catch (undoErr) {
+          undoFailed = true;
+          logFailure(logPath, "switchSession-undo", undoErr, { from: targetPath, to: bakPath });
+        }
+        logFailure(logPath, "switchSession", e, { target: targetPath, bak: bakPath });
+        safeNotify(
+          ctx,
+          undoFailed
+            ? `Restore failed and backup could not be moved back (left at ${targetPath}): ${e instanceof Error ? e.message : String(e)}`
+            : `Restore failed; backup put back (${e instanceof Error ? e.message : String(e)})`,
+          "warning",
+          logPath,
+        );
+        return;
+      }
 
       // Cancellation happens before teardown, so the switch never happened: undo the rename.
       if (result.cancelled) {
-        await fs.rename(targetPath, bakPath).catch(() => {});
-        safeNotify(ctx, "Restore cancelled; backup put back", "info", logPath);
+        try {
+          await fs.rename(targetPath, bakPath);
+          safeNotify(ctx, "Restore cancelled; backup put back", "info", logPath);
+        } catch (undoErr) {
+          logFailure(logPath, "cancel-undo", undoErr, { from: targetPath, to: bakPath });
+          safeNotify(ctx, `Restore cancelled, but backup could not be moved back (left at ${targetPath})`, "warning", logPath);
+        }
       }
     },
   });
