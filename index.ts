@@ -79,6 +79,7 @@ export default function nnExtension(pi: ExtensionAPI) {
   pi.registerCommand("nn", {
     description: "Start a new session; archive the current one as a backup (replaces previous backup)",
     handler: async (_args, ctx) => {
+      if (!ctx.hasUI) return;
       const sessionFile = ctx.sessionManager.getSessionFile();
 
       if (!sessionFile) {
@@ -166,6 +167,7 @@ export default function nnExtension(pi: ExtensionAPI) {
   pi.registerCommand("nnr", {
     description: "Restore the .nn.bak backup, swapping it with the current session (run again to swap back)",
     handler: async (_args, ctx) => {
+      if (!ctx.hasUI) return;
       const sessionFile = ctx.sessionManager.getSessionFile();
 
       if (!sessionFile) {
@@ -255,6 +257,7 @@ export default function nnExtension(pi: ExtensionAPI) {
       const outgoing = sessionFile;
       const logPath = path.join(sessionDir, LOG_NAME);
       let result: { cancelled?: boolean };
+      let swappedOutgoing = false;
       try {
         result = await ctx.switchSession(targetPath, {
           withSession: async (newCtx) => {
@@ -262,29 +265,38 @@ export default function nnExtension(pi: ExtensionAPI) {
             let tone: "info" | "warning" = "info";
             try {
               await fs.rename(outgoing, bakPath);
+              swappedOutgoing = true;
               report = `Restored ${path.basename(targetPath)}; previous session moved to ${BAK_NAME}`;
             } catch (e) {
-              logFailure(logPath, "swap", e, { from: outgoing, to: bakPath });
-              tone = "warning";
-              report = `Restored, but the previous session was left at ${outgoing} (${e instanceof Error ? e.message : String(e)})`;
+              if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+                report = `Restored ${path.basename(targetPath)}; previous session was empty (nothing moved to ${BAK_NAME})`;
+              } else {
+                logFailure(logPath, "swap", e, { from: outgoing, to: bakPath });
+                tone = "warning";
+                report = `Restored, but the previous session was left at ${outgoing} (${e instanceof Error ? e.message : String(e)})`;
+              }
             }
             safeNotify(newCtx, report, tone, logPath);
           },
         });
       } catch (e) {
         let undoFailed = false;
-        try {
-          await fs.rename(targetPath, bakPath);
-        } catch (undoErr) {
-          undoFailed = true;
-          logFailure(logPath, "switchSession-undo", undoErr, { from: targetPath, to: bakPath });
+        if (!swappedOutgoing) {
+          try {
+            await fs.rename(targetPath, bakPath);
+          } catch (undoErr) {
+            undoFailed = true;
+            logFailure(logPath, "switchSession-undo", undoErr, { from: targetPath, to: bakPath });
+          }
         }
         logFailure(logPath, "switchSession", e, { target: targetPath, bak: bakPath });
         safeNotify(
           ctx,
-          undoFailed
-            ? `Restore failed and backup could not be moved back (left at ${targetPath}): ${e instanceof Error ? e.message : String(e)}`
-            : `Restore failed; backup put back (${e instanceof Error ? e.message : String(e)})`,
+          swappedOutgoing
+            ? `Restore encountered an error after swapping sessions (restored file at ${targetPath}; previous session in ${BAK_NAME}): ${e instanceof Error ? e.message : String(e)}`
+            : undoFailed
+              ? `Restore failed and backup could not be moved back (left at ${targetPath}): ${e instanceof Error ? e.message : String(e)}`
+              : `Restore failed; backup put back (${e instanceof Error ? e.message : String(e)})`,
           "warning",
           logPath,
         );
